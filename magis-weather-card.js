@@ -136,6 +136,12 @@ class MagisWeatherCard extends HTMLElement {
     if (!config.entity) {
       throw new Error('Please provide "entity" (a weather entity) in the card configuration.');
     }
+    if (this.config && this.config.entity !== config.entity) {
+      this._unsubscribeForecast();
+      this._hourly = [];
+      this._daily = [];
+    }
+    this._lastStateSig = null;
     if (this._themeVarsApplied) {
       this._themeVarsApplied.forEach((v) => this.style.removeProperty(v));
       this._themeVarsApplied = null;
@@ -222,52 +228,123 @@ class MagisWeatherCard extends HTMLElement {
   set hass(hass) {
     this._hass = hass;
     this._subscribeForecast();
-    this._render();
+    // Home Assistant hands over a new hass object on EVERY state change
+    // anywhere in the system (often many per second). Only rebuild the card
+    // when something it actually shows has changed.
+    if (this._stateSignature() !== this._lastStateSig) this._render();
+  }
+
+  // Cheap fingerprint of everything from `hass` that the card displays.
+  _stateSignature() {
+    const h = this._hass;
+    const c = this.config;
+    if (!h || !c || !h.states) return '';
+    const st = h.states[c.entity];
+    const a = (st && st.attributes) || {};
+    const warn = (id) => {
+      const w = id && h.states[id];
+      return w ? [w.state, w.attributes.warning_1_name, w.attributes.warning_1_headline].join('~') : '';
+    };
+    const sun = h.states['sun.sun'];
+    return [
+      st ? st.state : '', a.temperature, a.wind_speed, a.wind_speed_unit,
+      warn(c.warning_entity), warn(c.advance_warning_entity),
+      sun ? sun.state : '', h.themes && h.themes.darkMode ? 'dark' : 'light',
+    ].join('|');
+  }
+
+  _hourKey() {
+    const d = new Date();
+    return d.getFullYear() + '-' + d.getMonth() + '-' + d.getDate() + '-' + d.getHours();
+  }
+
+  _timeString() {
+    return new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   }
 
   connectedCallback() {
-    this._clockTimer = setInterval(() => this._render(), 30 * 1000);
+    clearInterval(this._clockTimer);
+    this._clockTimer = setInterval(() => this._tick(), 10 * 1000);
+    this._subscribeForecast();
   }
 
   disconnectedCallback() {
     clearInterval(this._clockTimer);
+    this._clockTimer = null;
     if (this._themeRetryTimer) {
       clearTimeout(this._themeRetryTimer);
       this._themeRetryTimer = null;
     }
-    if (this._unsubHourly) this._unsubHourly();
-    if (this._unsubDaily) this._unsubDaily();
+    this._unsubscribeForecast();
+  }
+
+  // Runs every few seconds. Normally it only updates the clock text; the card
+  // is rebuilt only when something visible changed (new hour, new background
+  // from a theme/card-mod variable, changed states).
+  _tick() {
+    if (!this._hass || !this.config) return;
+    const stateObj = this._hass.states[this.config.entity];
+    if (stateObj) this._background(stateObj.state);
+    const bgKey = (this._bgLayers || []).join('|');
+    if (this._stateSignature() !== this._lastStateSig
+        || bgKey !== this._lastBgKey
+        || this._hourKey() !== this._lastHourKey) {
+      this._render();
+      return;
+    }
+    const el = this._root().querySelector('.time');
+    const t = this._timeString();
+    if (el && el.textContent !== t) el.textContent = t;
+  }
+
+  _unsubscribeForecast() {
+    // Invalidates subscriptions that are still being set up.
+    this._subToken = (this._subToken || 0) + 1;
+    (this._unsubs || []).splice(0).forEach((fn) => {
+      try {
+        const r = fn();
+        if (r && typeof r.catch === 'function') r.catch(() => {});
+      } catch (e) { /* connection already closed */ }
+    });
     this._subscribed = false;
   }
 
   async _subscribeForecast() {
-    if (!this._hass || !this.config || this._subscribed) return;
+    if (!this._hass || !this.config || this._subscribed || !this.isConnected) return;
     this._subscribed = true;
+    this._unsubs = this._unsubs || [];
+    const token = this._subToken = (this._subToken || 0) + 1;
     const entity_id = this.config.entity;
 
-    try {
-      this._unsubHourly = await this._hass.connection.subscribeMessage(
-        (msg) => {
-          this._hourly = msg.forecast || [];
-          this._render();
-        },
-        { type: 'weather/subscribe_forecast', entity_id, forecast_type: 'hourly' }
-      );
-    } catch (e) {
-      console.warn('MagIS Weather Card: hourly forecast not available', e);
-    }
+    const subscribe = async (forecast_type, assign) => {
+      try {
+        const unsub = await this._hass.connection.subscribeMessage(
+          (msg) => {
+            if (token !== this._subToken) return;
+            assign(msg.forecast || []);
+            this._render();
+          },
+          { type: 'weather/subscribe_forecast', entity_id, forecast_type }
+        );
+        if (token !== this._subToken) {
+          // Disconnected or reconfigured while the request was in flight:
+          // close it right away, otherwise it would stay open forever.
+          try {
+            const r = unsub();
+            if (r && typeof r.catch === 'function') r.catch(() => {});
+          } catch (e) { /* ignore */ }
+          return;
+        }
+        this._unsubs.push(unsub);
+      } catch (e) {
+        console.warn('MagIS Weather Card: ' + forecast_type + ' forecast not available', e);
+      }
+    };
 
-    try {
-      this._unsubDaily = await this._hass.connection.subscribeMessage(
-        (msg) => {
-          this._daily = msg.forecast || [];
-          this._render();
-        },
-        { type: 'weather/subscribe_forecast', entity_id, forecast_type: 'daily' }
-      );
-    } catch (e) {
-      console.warn('MagIS Weather Card: daily forecast not available', e);
-    }
+    await Promise.all([
+      subscribe('hourly', (f) => { this._hourly = f; }),
+      subscribe('daily', (f) => { this._daily = f; }),
+    ]);
   }
 
   // Lowercases and maps German condition names to the standard slug.
@@ -549,6 +626,9 @@ class MagisWeatherCard extends HTMLElement {
 
   _render() {
     if (!this._hass || !this.config) return;
+    this._lastStateSig = this._stateSignature();
+    this._lastHourKey = this._hourKey();
+    this._lastBgKey = (this._bgLayers || []).join('|');
     const stateObj = this._hass.states[this.config.entity];
 
     if (!stateObj) {
@@ -561,6 +641,7 @@ class MagisWeatherCard extends HTMLElement {
     const windSpeed = stateObj.attributes.wind_speed;
     const windUnit = stateObj.attributes.wind_speed_unit || '';
     const bg = this._background(condition);
+    this._lastBgKey = (this._bgLayers || []).join('|');
     const bgIsVideo = this._isVideo(bg);
     // Keep a reference to a currently-playing background video (if any)
     // before the DOM gets rebuilt below, so we can re-attach the same
