@@ -285,6 +285,18 @@ class MagisWeatherCard extends HTMLElement {
     if (!this._hass || !this.config) return;
     const stateObj = this._hass.states[this.config.entity];
     if (stateObj) this._background(stateObj.state);
+    // A theme/card-mod variable is configured but not found: a new <ha-card>
+    // makes card-mod apply its style again (which the many fast re-renders used
+    // to do by accident). Bounded: at most every 30 s, 20 times.
+    if ((this.config.theme || this.config.theme_background_variable) && !this._themeVarFound) {
+      const t = Date.now();
+      if (t - (this._lastHeal || 0) > 30000 && (this._healCount || 0) < 20) {
+        this._lastHeal = t;
+        this._healCount = (this._healCount || 0) + 1;
+        this._render();
+        return;
+      }
+    }
     const bgKey = (this._bgLayers || []).join('|');
     if (this._stateSignature() !== this._lastStateSig
         || bgKey !== this._lastBgKey
@@ -404,7 +416,17 @@ class MagisWeatherCard extends HTMLElement {
       }
     }
 
-    const computed = String(getComputedStyle(this).getPropertyValue(cssVar) || '').trim();
+    const read = (el) => (el ? String(getComputedStyle(el).getPropertyValue(cssVar) || '').trim() : '');
+    let computed = read(this);
+    let where = 'host';
+    if (!computed) {
+      // Depending on the card-mod version and timing, its style ends up either
+      // in this card's shadow root (:host = this card) or in the inner
+      // <ha-card>: look in both places.
+      const inner = this._rootEl && this._rootEl.querySelector ? this._rootEl.querySelector('ha-card') : null;
+      computed = read(inner);
+      where = 'ha-card';
+    }
     if (!computed) return [];
     const urls = [];
     const re = /url\(\s*(['"]?)([^'")]+)\1\s*\)/gi;
@@ -417,27 +439,67 @@ class MagisWeatherCard extends HTMLElement {
       const bare = safeUrl(computed);
       if (bare) urls.push(bare);
     }
+    if (urls.length) this._themeVarFound = '--' + name + ' @' + where;
     return urls;
   }
 
   _themeBackgrounds() {
+    this._themeVarFound = null;
     if ((!this.config.theme && !this.config.theme_background_variable) || !this._hass) return [];
     for (const name of this._themeVariableNames()) {
       const urls = this._themeBackgroundFor(name);
       if (urls.length) {
         this._themeWarned = null;
         this._themeRetries = 0;
+        this._healCount = 0;
         this._lastThemeUrls = urls;
+        this._saveThemeCache(urls);
         return urls;
       }
     }
-    // The variable can disappear for a moment (for example while card-mod
-    // re-applies its style): keep the last known background instead of
-    // switching to an empty card.
+    // The variable can be missing for a while (card-mod has not rendered yet,
+    // or is re-applying its style): show the last known background instead.
     if (this._lastThemeUrls && this._lastThemeUrls.length) return this._lastThemeUrls;
+    const cached = this._loadThemeCache();
+    if (cached.length) {
+      this._lastThemeUrls = cached;
+      return cached;
+    }
     if (this._scheduleThemeRetry()) return [];
     this._warnThemeEmpty();
     return [];
+  }
+
+  // Remembers the last background a theme/card-mod variable provided, so a
+  // freshly created card (dashboard switch, page reload) can show it right
+  // away while card-mod is still rendering. Only URLs are stored, they pass
+  // safeUrl() again when read back, and entries expire after 3 hours.
+  _themeCacheKey() {
+    return 'magis-weather-card:bg:' + this.config.entity + ':' + (this.config.theme_background_variable || this.config.theme || '');
+  }
+
+  _saveThemeCache(urls) {
+    const key = urls.join('|');
+    if (this._savedUrlsKey === key) return;
+    this._savedUrlsKey = key;
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(this._themeCacheKey(), JSON.stringify({ t: Date.now(), urls }));
+      }
+    } catch (e) { /* storage unavailable or full */ }
+  }
+
+  _loadThemeCache() {
+    try {
+      if (typeof localStorage === 'undefined') return [];
+      const raw = localStorage.getItem(this._themeCacheKey());
+      if (!raw) return [];
+      const data = JSON.parse(raw);
+      if (!data || !Array.isArray(data.urls) || Date.now() - Number(data.t) > 3 * 60 * 60 * 1000) return [];
+      return data.urls.map(safeUrl).filter(Boolean).slice(0, 8);
+    } catch (e) {
+      return [];
+    }
   }
 
   // card-mod renders its template asynchronously, so the variable can show up
@@ -476,6 +538,37 @@ class MagisWeatherCard extends HTMLElement {
 
   _now() {
     return new Date();
+  }
+
+  // `debug: true` shows one status line at the bottom of the card, to find out
+  // on a device without a console why a background does not show.
+  _debugText() {
+    const configured = !!(this.config.theme || this.config.theme_background_variable);
+    const names = configured ? this._themeVariableNames().map((n) => '--' + n).join(', ') : '';
+    const layers = this._bgLayers || [];
+    return [
+      'source: ' + (this._bgSource || 'none'),
+      'var: ' + (this._themeVarFound || (configured ? 'missing (' + names + ')' : 'not used')),
+      'layers: ' + layers.length,
+      'first: ' + (layers[0] || '-'),
+      'image: ' + (this._imgStatus || '-'),
+    ].join(' | ');
+  }
+
+  _probeImage(url) {
+    if (!url || this._probedUrl === url || typeof Image === 'undefined' || this._isVideo(url)) return;
+    this._probedUrl = url;
+    this._imgStatus = 'loading';
+    const im = new Image();
+    const done = (status) => {
+      if (this._probedUrl !== url) return;
+      this._imgStatus = status;
+      const el = this._root().querySelector('.debug');
+      if (el) el.textContent = this._debugText();
+    };
+    im.onload = () => done('ok ' + im.naturalWidth + 'x' + im.naturalHeight);
+    im.onerror = () => done('FAILED to load');
+    im.src = url;
   }
 
   // All rendering goes into one container inside the shadow root. Other nodes
@@ -543,6 +636,7 @@ class MagisWeatherCard extends HTMLElement {
       // A video cannot be a CSS background layer: if the first entry is a
       // video it is used alone, otherwise only the image layers are stacked.
       this._bgLayers = this._isVideo(themed[0]) ? [themed[0]] : themed.filter((u) => !this._isVideo(u));
+      this._bgSource = 'theme';
       return this._bgLayers[0];
     }
 
@@ -550,6 +644,7 @@ class MagisWeatherCard extends HTMLElement {
     if (folder.length) {
       const fallback = safeUrl(this.config.default_background);
       this._bgLayers = fallback && !this._isVideo(fallback) ? folder.concat([fallback]) : folder;
+      this._bgSource = 'folder';
       return this._bgLayers[0];
     }
 
@@ -564,6 +659,7 @@ class MagisWeatherCard extends HTMLElement {
     const list = (Array.isArray(raw) ? raw : (raw ? [raw] : [])).map(safeUrl).filter(Boolean);
     if (!list.length) {
       this._bgLayers = [];
+      this._bgSource = 'none';
       return '';
     }
     if (this._bgCondition !== normalized || !this._bgCurrent || !list.includes(this._bgCurrent)) {
@@ -571,6 +667,7 @@ class MagisWeatherCard extends HTMLElement {
       this._bgCurrent = list[Math.floor(Math.random() * list.length)];
     }
     this._bgLayers = [this._bgCurrent];
+    this._bgSource = 'images';
     return this._bgCurrent;
   }
 
@@ -817,6 +914,13 @@ class MagisWeatherCard extends HTMLElement {
           width: 40px;
           text-transform: capitalize;
         }
+        .debug {
+          margin-top: 8px;
+          font: 10px/1.3 monospace;
+          opacity: 0.85;
+          word-break: break-all;
+          text-shadow: ${textShadowCss};
+        }
         /* Shadow for ALL icons in the card (weather, wind, warning, forecast icons) */
         ha-icon {
           filter: ${iconShadowCss};
@@ -838,9 +942,12 @@ class MagisWeatherCard extends HTMLElement {
           </div>
           <div class="hourly">${this._renderHourly()}</div>
           <div class="daily">${this._renderDaily()}</div>
+          ${this.config.debug ? `<div class="debug">${escapeHtml(this._debugText())}</div>` : ''}
         </div>
       </ha-card>
     `;
+
+    if (this.config.debug && bg) this._probeImage(bg);
 
     // Re-attach the already-playing video element if the source hasn't
     // actually changed, so it keeps playing smoothly instead of
